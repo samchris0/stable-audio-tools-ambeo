@@ -17,7 +17,7 @@
             "type": "dac",
             "config": {
                 "latent_dim": 32,
-                "channels": 1536,
+                "channels": 1024,
                 "rates": [8, 8, 8, 4],
                 "out_channels": 4
             }
