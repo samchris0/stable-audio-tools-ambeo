@@ -827,6 +827,9 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
 
 
     def training_step(self, batch, batch_idx):
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        
         reals, json = batch
          
         log_dict = {}
@@ -1164,6 +1167,13 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
 
         self._staggered_logger.log(log_dict, self)
         
+        if torch.cuda.is_available():
+            peak_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
+            reserved_gib = torch.cuda.max_memory_reserved() / (1024 ** 3)
+
+            self.log("memory/peak_allocated_gib", peak_gib, on_step=True)
+            self.log("memory/peak_reserved_gib", reserved_gib, on_step=True)
+
         return loss
 
     def export_model(self, path, use_safetensors=False):
