@@ -139,6 +139,66 @@ class SpatialCovarianceLoss(nn.Module):
 
 
 @torch.no_grad()
+def directional_features(extractor, x, n_frames=None):
+    """Return pooled intensity vectors and energy for ACN/SN3D audio.
+
+    Shapes are (batch, 3, bands, frames) and (batch, bands, frames).
+    Use the same extractor settings and aligned audio for both inputs.
+    """
+    cr, _ = extractor.covariance(x, n_frames)
+    return {
+        "intensity": torch.stack((cr[:, W, X], cr[:, W, Y], cr[:, W, Z]), dim=1),
+        "energy": 0.5 * sum(cr[:, i, i] for i in range(4)),
+    }
+
+
+@torch.no_grad()
+def directional_metric(original_features, reconstructed_features, *, min_energy=1e-8,
+                       min_directionality=0.1, min_reconstructed_directionality=0.1,
+                       return_counts=False):
+    """Compare dominant directions in matching time/band regions.
+
+    Returns (mean angular error in degrees, valid fraction, missing fraction).
+    Original regions are valid when energy exceeds min_energy and intensity
+    magnitude / energy exceeds min_directionality. Missing fraction is the
+    fraction of valid original regions where reconstructed energy or relative
+    intensity fails its threshold. Angular error excludes those missing regions;
+    report both values together. If there are no eligible regions, the relevant
+    conditional result is NaN. Thresholds are illustrative, not calibrated.
+    """
+    if min_energy < 0 or min_directionality < 0 or min_reconstructed_directionality < 0:
+        raise ValueError("Thresholds must be nonnegative")
+    ref, pred = original_features, reconstructed_features
+    if (ref["intensity"].shape != pred["intensity"].shape or
+            ref["energy"].shape != pred["energy"].shape or
+            ref["intensity"].shape[:1] + ref["intensity"].shape[2:] != ref["energy"].shape or
+            ref["intensity"].shape[1] != 3):
+        raise ValueError("Expected matching intensity (B, 3, bands, frames) and energy shapes")
+    ref_norm = torch.linalg.vector_norm(ref["intensity"], dim=1)
+    pred_norm = torch.linalg.vector_norm(pred["intensity"], dim=1)
+    valid = (ref["energy"] > min_energy) & (ref_norm > min_directionality * ref["energy"]) & (ref_norm > 0)
+    present = ((pred["energy"] > min_energy) &
+               (pred_norm > min_reconstructed_directionality * pred["energy"]) & (pred_norm > 0))
+    comparable = valid & present
+    # atan2 is stable near both 0 and 180 degrees; no division by vector norms.
+    a = ref["intensity"].movedim(1, -1)
+    b = pred["intensity"].movedim(1, -1)
+    angle = torch.rad2deg(torch.atan2(torch.linalg.vector_norm(torch.cross(a, b, dim=-1), dim=-1),
+                                      (a * b).sum(dim=-1)))
+    nan = angle.new_tensor(float("nan"))
+    mean_angle = angle[comparable].mean() if comparable.any() else nan
+    valid_fraction = valid.float().mean()
+    missing_fraction = (~present)[valid].float().mean() if valid.any() else nan
+    if return_counts:
+        return {
+            "angle_sum": angle[comparable].sum(), "comparable_count": comparable.sum(),
+            "valid_count": valid.sum(), "region_count": valid.new_tensor(valid.numel(), dtype=torch.long),
+            "missing_count": (valid & ~present).sum(),
+        }
+    return mean_angle, valid_fraction, missing_fraction
+
+
+@torch.no_grad()
 def foa_report(extractor, x, n_frames=None):
     """Diagnostics for the decode-and-compare test (assumes SN3D).
     Returns per-band diffuseness in [0,1] (0 = single plane wave, 1 = fully diffuse) and the
@@ -177,6 +237,8 @@ class FOAVirtualMicLoss(torch.nn.Module):
         t = torch.einsum("nc,bct->bnt", self.D, target.float())
         return self.mrstft(p, t)
 
+
+"""
 if __name__ == "__main__":
     torch.manual_seed(0)
     for sr in (48000, 44100, 16000):
@@ -198,3 +260,4 @@ if __name__ == "__main__":
               f"| plane: diff={r['diffuseness'].mean():.3f} az={math.degrees(r['azimuth'].mean()):.1f} deg "
               f"| diffuse: diff={d['diffuseness'].mean():.3f} "
               f"| loss same={l_same:.4f} vs plane={l_diff.item():.3f} grad_ok={x.grad.abs().sum().item() > 0}")
+"""

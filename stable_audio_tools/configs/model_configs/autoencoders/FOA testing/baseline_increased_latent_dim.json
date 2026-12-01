@@ -68,7 +68,8 @@
                 "hop_size": 256,
                 "win_length": 1024
             },
-            "spatial": {}
+            "spatial": {},
+            "directional": {}
         },
 
         "demo": {

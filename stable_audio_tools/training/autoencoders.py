@@ -4,6 +4,7 @@ import torch
 import torchaudio
 import wandb
 import math
+import uuid
 import pytorch_lightning as pl
 from typing import Optional, Literal
 import numpy as np
@@ -21,6 +22,7 @@ from ..models.pretransforms import WaveletPretransform, PatchedPretransform
 from .losses import MelSpectrogramLoss, MultiLoss, AuralossLoss, ValueLoss, L1Loss, LossWithTarget, MSELoss, HubertLoss, CLAPLoss, TimeDomainMMDLoss
 from .losses import auraloss as auraloss
 from .losses import foa_spatial as foa_spatial
+from .metrics.directional_records import directional_record, append_directional_records
 from .utils import create_optimizer_from_config, create_scheduler_from_config, log_audio, log_image, log_metric, log_point_cloud, logger_project_name, StaggeredLogger
 
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
@@ -686,6 +688,14 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
                 self.eval_losses["spatial_cov"] = foa_spatial.SpatialCovarianceLoss(
                     sample_rate, **cfg.get('extractor', {}))
 
+        # Directional evaluation runs on CPU, one clip at a time, to avoid
+        # adding STFT allocations to the GPU validation peak.
+        self.directional_eval_config = (eval_loss_config or {}).get("directional")
+        if self.directional_eval_config is not None:
+            if self.autoencoder.out_channels != 4:
+                raise ValueError("Directional evaluation requires four-channel FOA output")
+            object.__setattr__(self, "_directional_extractor", foa_spatial.FOASpatialCovariance(
+                sample_rate, **self.directional_eval_config.get("extractor", {})))
         self.validation_step_outputs = []
 
         self.latent_std = 1.0
@@ -737,8 +747,21 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
         gc.collect()
         torch.cuda.empty_cache()
 
+    def on_validation_epoch_start(self):
+        if self.directional_eval_config is not None:
+            # Separate files avoid concurrent writes by distributed ranks and
+            # keep repeated validations at the same step distinct.
+            validation_id = uuid.uuid4().hex
+            output_dir = self.directional_eval_config.get("records_dir")
+            if output_dir is None:
+                output_dir = os.path.join(self.trainer.log_dir or self.trainer.default_root_dir,
+                                          "directional_validation")
+            self._directional_validation_id = validation_id
+            self._directional_records_path = os.path.join(
+                output_dir, f"step-{self.global_step}-rank-{self.global_rank}-{validation_id}.jsonl")
+
     def validation_step(self, batch, batch_idx):
-        reals, _ = batch
+        reals, metadata = batch
 
         # Remove extra dimension added by WebDataset
         if reals.ndim == 4 and reals.shape[0] == 1:
@@ -783,6 +806,30 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
                 "sum": (v * bs).to(self.device) if not torch.is_tensor(v) else v * bs,
                 "cnt": torch.tensor(bs, device=self.device, dtype=torch.float32),
             }
+        if self.directional_eval_config is not None:
+            cfg = self.directional_eval_config.get("thresholds", {})
+            # Keep only scalar sums/counts, so aggregation weights regions,
+            # not batches, and handles empty masks without propagating NaNs.
+            stats = None
+            rows = []
+            for sample_idx, (original, reconstruction) in enumerate(zip(reals.detach().cpu(), decoded.detach().cpu())):
+                ref = foa_spatial.directional_features(self._directional_extractor, original.unsqueeze(0))
+                pred = foa_spatial.directional_features(self._directional_extractor, reconstruction.unsqueeze(0))
+                current = foa_spatial.directional_metric(ref, pred, return_counts=True, **cfg)
+                stats = current if stats is None else {k: stats[k] + current[k] for k in current}
+                sample_metadata = metadata[sample_idx] if isinstance(metadata, (list, tuple)) and sample_idx < len(metadata) else (metadata if bs == 1 else {})
+                rows.append(directional_record(
+                    original, sample_metadata, current, step=self.global_step,
+                    epoch=self.current_epoch, validation_id=self._directional_validation_id,
+                    batch_idx=batch_idx, sample_idx=sample_idx))
+            append_directional_records(self._directional_records_path, rows)
+            for name, numerator, denominator in (
+                ("direction_error_deg", "angle_sum", "comparable_count"),
+                ("direction_valid_fraction", "valid_count", "region_count"),
+                ("direction_missing_fraction", "missing_count", "valid_count"),
+            ):
+                val_loss_dict[name] = {"sum": stats[numerator].to(self.device),
+                                       "cnt": stats[denominator].to(self.device)}
         self.validation_step_outputs.append(val_loss_dict)
         return val_loss_dict
 
@@ -805,6 +852,7 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
         
         # global mean = global_sum / global_count
         for k in keys:
+            # Undefined conditional metrics remain NaN when their mask is empty.
             val = totals_all[k] / counts_all[k]
             metric_name = f"val/{k}"
 
@@ -827,8 +875,8 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
 
 
     def training_step(self, batch, batch_idx):
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
         
         reals, json = batch
          
@@ -1167,9 +1215,9 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
 
         self._staggered_logger.log(log_dict, self)
         
-        if torch.cuda.is_available():
-            peak_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
-            reserved_gib = torch.cuda.max_memory_reserved() / (1024 ** 3)
+        if self.device.type == "cuda":
+            peak_gib = torch.cuda.max_memory_allocated(self.device) / (1024 ** 3)
+            reserved_gib = torch.cuda.max_memory_reserved(self.device) / (1024 ** 3)
 
             self.log("memory/peak_allocated_gib", peak_gib, on_step=True)
             self.log("memory/peak_reserved_gib", reserved_gib, on_step=True)
