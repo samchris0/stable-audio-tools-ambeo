@@ -8,6 +8,7 @@ import torch
 import torchaudio
 
 from stable_audio_tools.training.metrics.directional_records import directional_record
+from stable_audio_tools.training.metrics.foa_sample_metrics import FOASampleMetrics
 from stable_audio_tools.training.losses.foa_spatial import (
     FOASpatialCovariance, SpatialCovarianceLoss, directional_features, directional_metric,
 )
@@ -63,6 +64,9 @@ def evaluate(model, config, loader, output_dir, *, device="cpu", checkpoint_step
     spatial = SpatialCovarianceLoss(config["sample_rate"], **spatial_config)
     stft = STFTLoss(**eval_config.get("stft", {}))
     thresholds = direction_config.get("thresholds", {})
+    diagnostics = FOASampleMetrics(config["sample_rate"],
+        config.get("training", {}).get("loss_configs", {}).get("spectral", {}).get("config", {}),
+        min_energy=thresholds.get("min_energy", 1e-8), eps=extractor.eps)
     rows = []
     totals = {key: 0 for key in ("angle_sum", "comparable_count", "valid_count", "region_count", "missing_count")}
     with torch.inference_mode():
@@ -86,6 +90,7 @@ def evaluate(model, config, loader, output_dir, *, device="cpu", checkpoint_step
             sample_metadata = metadata[0] if isinstance(metadata, (list, tuple)) else metadata
             row = directional_record(original[0], sample_metadata, counts, step=checkpoint_step,
                                      epoch=None, validation_id="offline", batch_idx=batch_idx, sample_idx=0)
+            row.update(diagnostics(original, reconstruction, ref, pred))
             row["stft_loss"] = float(stft(reconstruction, original))
             row["spatial_cov_loss"] = float(spatial(reconstruction, original))
             row["reference_hash_match"] = (row["audio_sha256"] in reference_hashes
@@ -122,6 +127,11 @@ def evaluate(model, config, loader, output_dir, *, device="cpu", checkpoint_step
                "direction_missing_fraction", "comparable_count", "valid_count", "region_count",
                "missing_count", "stft_loss", "spatial_cov_loss", "reference_hash_match",
                "original_audio", "reconstruction_audio"]
+    columns += ["diffuseness_abs_error", "diffuseness_original_mean", "diffuseness_reconstruction_mean",
+                "diffuseness_comparable_regions"]
+    for pair in ("w_y", "w_z", "w_x", "y_z", "y_x", "z_x"):
+        columns += [f"coherence_{pair}_abs_error", f"coherence_{pair}_regions"]
+    columns += [f"virtual_mic_{name}_mrstft" for name in ("pos_x", "neg_x", "pos_y", "neg_y", "pos_z", "neg_z")]
     with (output_dir / "samples.csv").open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()

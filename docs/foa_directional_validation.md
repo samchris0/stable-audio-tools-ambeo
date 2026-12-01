@@ -22,6 +22,28 @@ WebDataset key when available, available crop timestamps and mixture details,
 the three per-clip metrics, and their region counts. Undefined values are JSON
 `null`. Validation step numbers do not imply a checkpoint was saved at that step.
 
+Each row also includes the following per-sample CPU diagnostics:
+
+* `diffuseness_abs_error`, original and reconstruction mean diffuseness, and
+  `diffuseness_comparable_regions`. These use the same clamped intensity/energy
+  estimator as `foa_report`; regions where either signal's energy is at or below
+  the directional `min_energy` threshold are excluded. Results are `null` if
+  none remain. This is an uncalibrated estimator, not a perceptual measurement.
+* `coherence_<pair>_abs_error` and `coherence_<pair>_regions` for the six pairs
+  W-Y, W-Z, W-X, Y-Z, Y-X and Z-X. These are mean absolute errors in the real
+  normalized covariance, using the directional extractor's band and pooling
+  settings. Regions are included when both original channel energies exceed
+  `min_energy`; a reconstruction with zero energy is not masked out. Undefined
+  pairs are `null`. These values are diagnostics, not a measure of phase alone.
+* `virtual_mic_<direction>_mrstft` for ±X, ±Y, ±Z. Each is evaluated separately
+  using the training spectral config and the default virtual microphone pattern.
+  Separate scores need not average to the jointly reduced training loss; they
+  share its limitations as a measure of perceived spatial quality.
+
+The six microphone STFT evaluations add CPU work at each validation pass. These
+new fields are saved locally per sample and are not uploaded to W&B. The offline
+evaluator includes the same fields in `samples.csv` and `samples.jsonl`.
+
 `audio_sha256` identifies the exact trimmed float32 audio evaluated, including
 mixing, cropping, normalization, and augmentation. Match hashes to compare the
 same input across passes; a path alone does not identify a crop or mixture. The

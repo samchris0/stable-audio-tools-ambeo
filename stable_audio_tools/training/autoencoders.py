@@ -23,6 +23,7 @@ from .losses import MelSpectrogramLoss, MultiLoss, AuralossLoss, ValueLoss, L1Lo
 from .losses import auraloss as auraloss
 from .losses import foa_spatial as foa_spatial
 from .metrics.directional_records import directional_record, append_directional_records
+from .metrics.foa_sample_metrics import FOASampleMetrics
 from .utils import create_optimizer_from_config, create_scheduler_from_config, log_audio, log_image, log_metric, log_point_cloud, logger_project_name, StaggeredLogger
 
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
@@ -696,6 +697,10 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
                 raise ValueError("Directional evaluation requires four-channel FOA output")
             object.__setattr__(self, "_directional_extractor", foa_spatial.FOASpatialCovariance(
                 sample_rate, **self.directional_eval_config.get("extractor", {})))
+            object.__setattr__(self, "_foa_sample_metrics", FOASampleMetrics(
+                sample_rate, loss_config.get("spectral", {}).get("config", {}),
+                min_energy=self.directional_eval_config.get("thresholds", {}).get("min_energy", 1e-8),
+                eps=self._directional_extractor.eps))
         self.validation_step_outputs = []
 
         self.latent_std = 1.0
@@ -818,10 +823,12 @@ class AutoencoderTrainingWrapper(pl.LightningModule):
                 current = foa_spatial.directional_metric(ref, pred, return_counts=True, **cfg)
                 stats = current if stats is None else {k: stats[k] + current[k] for k in current}
                 sample_metadata = metadata[sample_idx] if isinstance(metadata, (list, tuple)) and sample_idx < len(metadata) else (metadata if bs == 1 else {})
-                rows.append(directional_record(
+                row = directional_record(
                     original, sample_metadata, current, step=self.global_step,
                     epoch=self.current_epoch, validation_id=self._directional_validation_id,
-                    batch_idx=batch_idx, sample_idx=sample_idx))
+                    batch_idx=batch_idx, sample_idx=sample_idx)
+                row.update(self._foa_sample_metrics(original.unsqueeze(0), reconstruction.unsqueeze(0), ref, pred))
+                rows.append(row)
             append_directional_records(self._directional_records_path, rows)
             for name, numerator, denominator in (
                 ("direction_error_deg", "angle_sum", "comparable_count"),

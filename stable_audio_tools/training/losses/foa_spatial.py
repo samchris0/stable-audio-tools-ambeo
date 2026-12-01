@@ -146,9 +146,15 @@ def directional_features(extractor, x, n_frames=None):
     Use the same extractor settings and aligned audio for both inputs.
     """
     cr, _ = extractor.covariance(x, n_frames)
+    channel_energy = torch.stack([cr[:, i, i] for i in range(4)], dim=1)
     return {
         "intensity": torch.stack((cr[:, W, X], cr[:, W, Y], cr[:, W, Z]), dim=1),
         "energy": 0.5 * sum(cr[:, i, i] for i in range(4)),
+        "channel_energy": channel_energy,
+        "coherence": torch.stack([
+            cr[:, i, j] / torch.sqrt(channel_energy[:, i] * channel_energy[:, j] + extractor.eps)
+            for i, j in PAIRS
+        ], dim=1),
     }
 
 
