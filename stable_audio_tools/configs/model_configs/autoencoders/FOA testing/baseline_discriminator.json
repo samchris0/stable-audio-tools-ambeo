@@ -1,13 +1,14 @@
 {
     "model_type": "autoencoder",
-    "sample_size": 1439744,
+    "sample_size": 98304,
     "sample_rate": 44100,
     "audio_channels": 4,
     "model": {
         "encoder": {
             "type": "dac",
             "config": {
-                "latent_dim": 128,
+                "in_channels": 4,
+                "latent_dim": 64,
                 "d_model": 128,
                 "strides": [4, 8, 8, 8]
             }
@@ -15,30 +16,31 @@
         "decoder": {
             "type": "dac",
             "config": {
-                "latent_dim": 64,
-                "channels": 1536,
-                "rates": [8, 8, 8, 4]
+                "latent_dim": 32,
+                "channels": 768,
+                "rates": [8, 8, 8, 4],
+                "out_channels": 4
             }
         },
         "bottleneck": {
             "type": "vae"
         },
-        "latent_dim": 64,
+        "latent_dim": 32,
         "downsampling_ratio": 2048, 
         "io_channels": 4
     },
     "training": {
         "learning_rate": 1e-4,
-        "warmup_steps": 0,
-        "use_ema": true,
+        "warmup_steps": 10000,
+        "use_ema": false,
         "loss_configs": {
             "discriminator": {
                 "type": "encodec",
                 "config": {
-                    "filters": 32,
-                    "n_ffts": [2048, 1024, 512, 256, 128, 64, 32],
-                    "hop_lengths": [512, 256, 128, 64, 32, 16, 8],
-                    "win_lengths": [2048, 1024, 512, 256, 128, 64, 32]
+                    "filters": 4,
+                    "n_ffts": [1024, 256],
+                    "hop_lengths": [256, 64],
+                    "win_lengths": [1024, 256]
                 },
                 "weights": {
                     "adversarial": 0.1,
@@ -72,7 +74,8 @@
                 "hop_size": 256,
                 "win_length": 1024
             },
-            "spatial": {}
+            "spatial": {},
+            "directional": {}
         },
 
         "demo": {
